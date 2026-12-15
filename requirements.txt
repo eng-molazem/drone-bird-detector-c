@@ -1,0 +1,33 @@
+# ============================================================
+# Drone / Bird detector - requirements
+# ============================================================
+#
+# 1) THE C PROGRAM (drone_monitor.c) needs NO Python libraries.
+#    It only needs:
+#      - 64-bit C compiler with pthreads   : MinGW-w64 / TDM-GCC (Windows)  or  gcc (Linux)
+#      - onnxruntime 1.32.0 shared library : bin/onnxruntime.dll  (libonnxruntime.so on Linux)
+#      - model file                        : drone_classifier.onnx
+#      - headers in third_party/           : onnxruntime_c_api.h (v1.32.0), stb_image.h, stb_image_resize.h
+#
+# 2) PYTHON PART (training notebook + exporting the model to ONNX)
+#    Install with:   pip install -r requirements.txt
+#    (Kaggle and Colab already include most of these.)
+#
+# Tested with Python 3.13, 64-bit.
+
+# --- training (drone_classifier.ipynb) ---
+torch==2.12.0
+torchvision==0.27.0
+numpy==2.2.6
+pillow==12.3.0
+tqdm==4.67.3
+matplotlib==3.10.7
+scikit-learn==1.8.0
+PyYAML==6.0.3
+gradio==6.15.2          # optional: web demo cell
+kaggle                  # only needed on Colab to download the dataset
+
+# --- export to ONNX / verification ---
+onnx==1.23.2
+onnxscript==0.7.2
+onnxruntime==1.32.0     # its DLL is copied to bin/ by build.bat

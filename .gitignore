@@ -1,0 +1,5 @@
+bin/
+incoming/
+*.log
+__pycache__/
+امر*.txt
