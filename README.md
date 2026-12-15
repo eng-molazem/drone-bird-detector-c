@@ -149,3 +149,7 @@ Without `--led-file` the alarm only appears in the log.
 ## Note
 
 The two model files are stored with [Git LFS](https://git-lfs.com/); install it (`git lfs install`) before cloning.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Check the Kaggle dataset license before redistributing the trained model.
