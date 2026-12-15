@@ -146,7 +146,6 @@ Without `--led-file` the alarm only appears in the log.
 - [PyTorch / torchvision](https://pytorch.org/) for training
 - Dataset: Kaggle `muhammadsaoodsarwar/drone-vs-bird` (check its license before redistributing)
 
-## Notes for GitHub
+## Note
 
-- `drone_classifier.pt` (~82 MB) and `drone_classifier.onnx` (~81 MB) are close to GitHub's 100 MB per-file limit. Consider [Git LFS](https://git-lfs.com/) or attaching them to a Release.
-- `bin/` (contains a 22 MB DLL) and `incoming/` are better left out of the repository (add them to `.gitignore`).
+The two model files are stored with [Git LFS](https://git-lfs.com/); install it (`git lfs install`) before cloning.
