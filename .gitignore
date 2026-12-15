@@ -3,3 +3,4 @@ incoming/
 *.log
 __pycache__/
 امر*.txt
+alarms/
