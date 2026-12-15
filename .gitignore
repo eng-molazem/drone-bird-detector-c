@@ -4,3 +4,6 @@ incoming/
 __pycache__/
 امر*.txt
 alarms/
+
+# recorded training frames (private)
+data/

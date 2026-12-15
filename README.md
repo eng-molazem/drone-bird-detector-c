@@ -2,7 +2,7 @@
 
 A small C program that watches a **live camera** (or a folder of images), classifies what it sees as **drone** or **bird** with a trained deep-learning model, and when a drone is confirmed it **fires an alarm (siren + LED/button + log + snapshot) and closes**.
 
-- **Model:** EfficientNetV2-S (transfer learning, PyTorch), exported to ONNX.
+- **Model (default):** a ready-made, free **YOLOv5s drone detector** ([engdarwish/drone-detection-yolov5](https://huggingface.co/engdarwish/drone-detection-yolov5), MIT license), trained on about 40,000 images including background negatives, 416x416 input, about 30 ms per frame on a laptop CPU. My own EfficientNetV2-S drone/bird classifier is still supported with `--model drone_classifier.onnx`.
 - **Runtime:** plain C (`drone_monitor.c`) + ONNX Runtime C API. No Python needed to run it.
 - **Threads:**
   - **Thread 1 – inference:** takes the newest camera frame (or new images in a folder), runs the model, decides drone / bird / other / uncertain.
@@ -23,22 +23,14 @@ thread 2 on ALARM: siren (alternating beeps) + LED on for --alarm-seconds (defau
 thread 2 always:   heartbeat log every 10 s; no frames for 30 s → watchdog error
 ```
 
-A frame is classified as drone/bird only if the model confidence is at least `--conf` (default 80%). Otherwise it is logged as `uncertain`.
+A frame counts as *drone* only if the best detection score is at least `--conf` (default **0.50** for the YOLO detector, **0.80** for the classifiers). The program recognises the model type from the ONNX output shape, so `--model` can point to either kind.
 
 ## Model
 
-| | |
-|---|---|
-| Classes | `bird` (0), `drone` (1), and optionally `other` (2). The program reads the class count from the model. Only `drone` raises the alarm. |
-| Architecture | EfficientNetV2-S, input 320×320 |
-| Dataset | Kaggle `muhammadsaoodsarwar/drone-vs-bird` (+ your own webcam frames for `other`) |
-| Test accuracy (2-class model) | 99.85 % on 668 held-out images from the same dataset |
+**Default: `drone_yolov5s.onnx`** - YOLOv5s single-class drone detector, downloaded from Hugging Face ([engdarwish/drone-detection-yolov5](https://huggingface.co/engdarwish/drone-detection-yolov5), MIT). The program uses the best box score as P(drone). Checked on real images: a drone photo scores 0.92, two bird photos 0.25-0.28, and a webcam frame of a person in a dark room 0.001. On the live webcam it raised no false alarm in 92 consecutive frames. This is a small check, not a benchmark: test it with your own camera and a real drone before relying on it.
 
-> **Important – false alarms.** The 2-class model that is committed here only knows drone and bird, so it is forced to call *everything else* one of them. On a real webcam looking at a person in a room it reported "drone" with 97 % confidence. The 99.85 % figure comes from the same dataset and says nothing about that. To get a reliable alarm, train the 3-class model with frames from **your own camera** (next section) before using it.
-
-Training is done in [`drone_classifier.ipynb`](drone_classifier.ipynb) (Kaggle / Colab, GPU).
-
-## Make the alarm reliable: train with your own camera
+**Optional: `drone_classifier.onnx`** - my own EfficientNetV2-S classifier (bird / drone / optional other), trained in [`drone_classifier.ipynb`](drone_classifier.ipynb) on Kaggle `muhammadsaoodsarwar/drone-vs-bird` (99.85 % on 668 images of that dataset). It only knows drone and bird, so it can call a person in a room "drone". Use it only after training the 3-class version with your own camera frames (next section).
+## Optional: train your own 3-class classifier with your own camera
 
 1. **Record frames** with the same camera and in the same place where you will use it (a few minutes each, move around, change lights, other people walking by):
 
@@ -58,7 +50,8 @@ Training is done in [`drone_classifier.ipynb`](drone_classifier.ipynb) (Kaggle /
 |---|---|
 | `drone_monitor.c` | The program |
 | `build.bat` | Windows build script |
-| `drone_classifier.onnx` | Model used by the C program |
+| `drone_yolov5s.onnx` | Default model (YOLOv5s drone detector, MIT) |
+| `drone_classifier.onnx` | My own EfficientNetV2-S classifier (optional) |
 | `drone_classifier.pt` | PyTorch checkpoint (training output) |
 | `drone_classifier.ipynb` | Training notebook |
 | `third_party/` | Headers: ONNX Runtime C API (v1.32.0), `stb_image`, `stb_image_resize`, `stb_image_write` |
@@ -154,12 +147,12 @@ Copy `.jpg`, `.jpeg`, `.png` or `.bmp` images into `incoming/`. In folder mode t
 | `--keep-running` | off | Do not close after a drone (LED blinks for `--hold` s) |
 | `--stop-on-drone` | off in folder mode | Close after a drone in folder mode too |
 | `--interval MS` | `200` | Pause between camera frames |
-| `--conf X` | `0.80` | Minimum confidence (0–1) |
+| `--conf X` | `0.50` YOLO / `0.80` classifier | Minimum confidence (0–1) |
 | `--no-tta` | off | Skip the mirrored-image average (about 2× faster, slightly less accurate) |
 | `--hold S` | `10` | LED blink time in keep-running / folder mode |
 | `--snap-dir DIR` | `alarms` | Snapshot folder |
 | `--save-frame` | | Save one camera frame and exit |
-| `--model FILE` | `drone_classifier.onnx` | ONNX model |
+| `--model FILE` | `drone_yolov5s.onnx` | ONNX model (YOLO detector or classifier) |
 | `--ort-lib FILE` | next to the exe / system | ONNX Runtime library |
 | `--led-file FILE` | none | File that receives `1`/`0` for the alarm LED |
 | `--led-invert` | off | LED is active-low |
@@ -188,8 +181,8 @@ Without `--led-file` there is no LED; the alarm is still the siren (Windows beep
 - **Camera capture is implemented for Windows only** (Media Foundation). On Linux / Raspberry Pi use folder mode for now (a V4L2 camera backend is not written yet).
 - Camera mode was tested with a virtual webcam showing a placeholder image; the alarm path was tested with a forced-drone test build. It has **not** been tested on a real drone in front of a camera.
 - A frame takes roughly 0.2–0.7 s on a laptop CPU (about 1–5 frames/s), so fast-moving small drones may be missed. `--no-tta` roughly halves that.
-- The committed 2-class model only knows drone and bird, so it reports one of them for almost anything (a black placeholder frame came out as "bird" with 95 %, a person in a room as "drone" with 97 %). `--confirm` and `--conf` cannot fix that for a still scene; train the 3-class model with your own frames (see above).
-- Only drone vs bird. No "other object" class.
+- The default YOLO model detects drones only (no bird class): a bird is simply "no drone". Small or far drones may score low; if a real drone is missed, lower --conf (try 0.35) and keep --confirm 3. The detector is a third-party model whose accuracy on your camera I could only spot-check.
+- The optional own classifier only knows drone and bird (or 3 classes if retrained), so it can call anything else a drone; see the training section.
 - JPEG EXIF orientation is **not** applied (the Python training pipeline did apply it), so rotated phone photos may be classified slightly worse.
 - Very small images (e.g. 16×16) are upscaled slightly differently from the Python pipeline and can give different probabilities.
 - Tested on Windows 11 with TDM-GCC 64-bit. The Linux / syslog / GPIO code paths are written but **not tested**.
@@ -198,6 +191,7 @@ Without `--led-file` there is no LED; the alarm is still the siren (Windows beep
 
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT)
 - [stb](https://github.com/nothings/stb) `stb_image.h`, `stb_image_resize.h`, `stb_image_write.h` (public domain / MIT)
+- [engdarwish/drone-detection-yolov5](https://huggingface.co/engdarwish/drone-detection-yolov5): the default drone detector model (MIT)
 - [PyTorch / torchvision](https://pytorch.org/) for training
 - Dataset: Kaggle `muhammadsaoodsarwar/drone-vs-bird` (check its license before redistributing)
 

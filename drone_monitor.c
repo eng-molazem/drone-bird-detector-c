@@ -2,7 +2,7 @@
  * drone_monitor.c  -  Drone / Bird detector service in C (ONNX Runtime + pthreads)
  *
  *   thread 1 (inference_thread)  : takes the newest camera frame (or watches a folder of images),
- *                                  runs the trained model (drone_classifier.onnx), decides drone or not.
+ *                                  runs the model (drone_yolov5s.onnx), decides drone or not.
  *   thread 2 (supervisor_thread) : never stops; keeps the program alive, drives the alarm
  *                                  (siren + LED/button), writes heartbeat + watchdog logs.
  *   capture thread (camera mode) : reads the camera continuously so the live preview stays smooth.
@@ -84,18 +84,26 @@ static const GUID MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME = {0x60d0e559, 0x52f8, 0x
 #include "third_party/stb/stb_image_write.h"
 
 /* ------------------------------------------------------------------ constants */
-#define IMG_SIZE 320 /* must match training (IMG_SIZE) */
+#define MAX_IMG 640 /* largest model input side supported (buffers are sized for it) */
 #define MAX_CLASSES 8
-/* class order from training (alphabetical): 0 = bird, 1 = drone, 2 = other (3-class model only) */
+/* Two kinds of model are supported (detected from the ONNX output shape):
+ *  - classifier  [1,N]        : N = 2 or 3 classes, order 0 = bird, 1 = drone, 2 = other (320x320, ImageNet norm)
+ *  - YOLO detector [1,R,5+nc] : YOLOv5-style decoded output; the best "drone" box score is used (0..1 input, letterbox)
+ * In both cases index 1 = drone in the verdict, and only drone raises the alarm. */
 #define DRONE_IDX 1
 static const char *CLASS_NAMES[3] = {"bird", "drone", "other"};
-static int g_nclass = 2; /* read from the model */
+static int g_nclass = 2;  /* read from the model */
+static int g_in = 320;    /* model input side in pixels, read from the model */
+static int g_yolo = 0;    /* 1 = YOLO detector model */
+static int g_conf_user = 0; /* 1 = --conf given on the command line */
+static int g_yolo_rows = 0, g_yolo_cols = 0;
+static float g_best_box[4]; /* last best drone box in model-input pixels (cx, cy, w, h), for the preview */
 static const float MEAN[3] = {0.485f, 0.456f, 0.406f};
 static const float STD[3] = {0.229f, 0.224f, 0.225f};
 
 /* ------------------------------------------------------------------ config */
 typedef struct {
-    const char *model_path;   /* drone_classifier.onnx */
+    const char *model_path;   /* drone_yolov5s.onnx */
     const char *ort_lib;      /* path to onnxruntime.dll / libonnxruntime.so */
     const char *watch_dir;    /* folder mode: folder with incoming images (NULL = camera mode) */
     const char *led_file;     /* file to write '1'/'0' for the alarm LED (GPIO sysfs, LED class) */
@@ -118,7 +126,7 @@ typedef struct {
     int preview;              /* show the live window */
 } Config;
 
-static Config cfg = {"drone_classifier.onnx", NULL, NULL, NULL, 0, NULL, 0.80f, 0, 10, 500, 0,
+static Config cfg = {"drone_yolov5s.onnx", NULL, NULL, NULL, 0, NULL, 0.80f, 0, 10, 500, 0,
                      0, 200, -1, 5, 1, 0, "alarms", NULL, 1000, 1};
 
 static volatile int g_exit_code = 0;
@@ -199,6 +207,7 @@ typedef struct {
     OrtEnv *env;
     OrtSession *sess;
     OrtMemoryInfo *mem;
+    char in_name[128], out_name[128];
 } Model;
 
 static int ort_failed(OrtStatus *st, const char *where) {
@@ -260,6 +269,29 @@ static int model_load(Model *m, const char *path) {
     if (ort_failed(st, "CreateSession")) return 0;
     if (!ORT_OK(g_ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &m->mem), "CreateCpuMemoryInfo"))
         return 0;
+
+    /* tensor names and input size come from the model, so different models work without changes */
+    OrtAllocator *al = NULL;
+    char *nm = NULL;
+    if (!ORT_OK(g_ort->GetAllocatorWithDefaultOptions(&al), "GetAllocator")) return 0;
+    if (!ORT_OK(g_ort->SessionGetInputName(m->sess, 0, al, &nm), "InputName")) return 0;
+    snprintf(m->in_name, sizeof m->in_name, "%s", nm);
+    al->Free(al, nm);
+    if (!ORT_OK(g_ort->SessionGetOutputName(m->sess, 0, al, &nm), "OutputName")) return 0;
+    snprintf(m->out_name, sizeof m->out_name, "%s", nm);
+    al->Free(al, nm);
+
+    OrtTypeInfo *ti = NULL;
+    if (ORT_OK(g_ort->SessionGetInputTypeInfo(m->sess, 0, &ti), "InputTypeInfo")) {
+        const OrtTensorTypeAndShapeInfo *tsi = NULL;
+        size_t nd = 0;
+        int64_t d[8] = {0};
+        if (ORT_OK(g_ort->CastTypeInfoToTensorInfo(ti, &tsi), "CastTypeInfo") && tsi &&
+            ORT_OK(g_ort->GetDimensionsCount(tsi, &nd), "GetDimensionsCount") && nd == 4 &&
+            ORT_OK(g_ort->GetDimensions(tsi, d, 4), "GetDimensions") && d[2] == d[3] && d[2] >= 32 && d[2] <= MAX_IMG)
+            g_in = (int)d[2];
+        g_ort->ReleaseTypeInfo(ti);
+    }
     return 1;
 }
 
@@ -271,24 +303,46 @@ static void model_free(Model *m) {
 
 /* One forward pass: input NCHW float (1x3xSxS) -> logits[g_nclass]. The first call also learns the class count. */
 static int model_run(Model *m, float *input, float *logits) {
-    static const char *in_names[] = {"input"};
-    static const char *out_names[] = {"logits"};
-    int64_t shape[4] = {1, 3, IMG_SIZE, IMG_SIZE};
+    const char *in_names[1] = {m->in_name};
+    const char *out_names[1] = {m->out_name};
+    int64_t shape[4] = {1, 3, g_in, g_in};
     OrtValue *in = NULL, *out = NULL;
     int ok = 0;
 
-    if (!ORT_OK(g_ort->CreateTensorWithDataAsOrtValue(m->mem, input, sizeof(float) * 3 * IMG_SIZE * IMG_SIZE, shape, 4,
+    if (!ORT_OK(g_ort->CreateTensorWithDataAsOrtValue(m->mem, input, sizeof(float) * 3 * g_in * g_in, shape, 4,
                                                       ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in),
                 "CreateTensor"))
         return 0;
     if (ORT_OK(g_ort->Run(m->sess, NULL, in_names, (const OrtValue *const *)&in, 1, out_names, 1, &out), "Run")) {
         float *p = NULL;
         OrtTensorTypeAndShapeInfo *info = NULL;
-        size_t n = 0;
+        size_t n = 0, nd = 0;
+        int64_t d[8] = {0};
         if (ORT_OK(g_ort->GetTensorMutableData(out, (void **)&p), "GetTensorMutableData") &&
             ORT_OK(g_ort->GetTensorTypeAndShape(out, &info), "GetTensorTypeAndShape") &&
-            ORT_OK(g_ort->GetTensorShapeElementCount(info, &n), "GetTensorShapeElementCount")) {
-            if (n >= 2 && n <= MAX_CLASSES) {
+            ORT_OK(g_ort->GetTensorShapeElementCount(info, &n), "GetTensorShapeElementCount") &&
+            ORT_OK(g_ort->GetDimensionsCount(info, &nd), "GetDimensionsCount") && nd <= 8 &&
+            ORT_OK(g_ort->GetDimensions(info, d, nd), "GetDimensions")) {
+            if (nd == 3 && d[2] >= 6 && d[1] > 0) {
+                /* YOLO detector, decoded rows: cx, cy, w, h, objectness, class scores... Single class: drone.
+                 * Several classes: the class named "drone" must be class 0 (true for single-class drone models). */
+                g_yolo = 1;
+                g_yolo_rows = (int)d[1];
+                g_yolo_cols = (int)d[2];
+                float best = 0;
+                const float *r = p;
+                logits[1] = logits[2] = logits[3] = logits[4] = 0;
+                for (int i = 0; i < g_yolo_rows; i++, r += g_yolo_cols) {
+                    float s = r[4] * r[5];
+                    if (s > best) {
+                        best = s;
+                        logits[1] = r[0]; logits[2] = r[1]; logits[3] = r[2]; logits[4] = r[3];
+                    }
+                }
+                logits[0] = best;
+                g_nclass = 2;
+                ok = 1;
+            } else if (n >= 2 && n <= MAX_CLASSES) {
                 for (size_t i = 0; i < n; i++) logits[i] = p[i];
                 g_nclass = (int)n;
                 ok = 1;
@@ -356,12 +410,13 @@ static void mkdirs(const char *path) {
 /* ------------------------------------------------------------------ image preprocessing */
 /* RGB bytes (SxSx3, HWC) -> normalized float NCHW; flip = mirror horizontally (TTA like in training eval). */
 static void to_tensor(const unsigned char *rgb, float *dst, int flip) {
-    const int S2 = IMG_SIZE * IMG_SIZE;
-    for (int y = 0; y < IMG_SIZE; y++) {
-        for (int x = 0; x < IMG_SIZE; x++) {
-            int sx = flip ? (IMG_SIZE - 1 - x) : x;
-            const unsigned char *px = rgb + (y * IMG_SIZE + sx) * 3;
-            for (int c = 0; c < 3; c++) dst[c * S2 + y * IMG_SIZE + x] = (px[c] / 255.0f - MEAN[c]) / STD[c];
+    const int S = g_in, S2 = g_in * g_in;
+    for (int y = 0; y < S; y++) {
+        for (int x = 0; x < S; x++) {
+            int sx = flip ? (S - 1 - x) : x;
+            const unsigned char *px = rgb + (y * S + sx) * 3;
+            for (int c = 0; c < 3; c++)
+                dst[c * S2 + y * S + x] = g_yolo ? px[c] / 255.0f : (px[c] / 255.0f - MEAN[c]) / STD[c];
         }
     }
 }
@@ -387,10 +442,30 @@ static const char *label_name(int label) {
 
 /* RGB frame (w x h x 3) -> resize to SxS (bilinear, anti-aliased) -> model (+ flip-TTA) -> verdict. */
 static int classify_rgb(Model *m, const unsigned char *rgb, int w, int h, float *buf_a, float *buf_b, Verdict *v) {
-    unsigned char *rs = (unsigned char *)malloc(IMG_SIZE * IMG_SIZE * 3);
+    const int S = g_in;
+    unsigned char *rs = (unsigned char *)malloc((size_t)S * S * 3);
     if (!rs) return 0;
-    int ok = stbir_resize_uint8_generic(rgb, w, h, 0, rs, IMG_SIZE, IMG_SIZE, 0, 3, STBIR_ALPHA_CHANNEL_NONE, 0,
-                                        STBIR_EDGE_CLAMP, STBIR_FILTER_TRIANGLE, STBIR_COLORSPACE_LINEAR, NULL);
+    int ok;
+    if (g_yolo) {
+        /* letterbox: keep the aspect ratio, pad with gray (114) like YOLO training */
+        float r = (float)S / (float)(w > h ? w : h);
+        int nw = (int)(w * r + 0.5f), nh = (int)(h * r + 0.5f);
+        if (nw < 1) nw = 1;
+        if (nh < 1) nh = 1;
+        unsigned char *tmp = (unsigned char *)malloc((size_t)nw * nh * 3);
+        if (!tmp) { free(rs); return 0; }
+        ok = stbir_resize_uint8_generic(rgb, w, h, 0, tmp, nw, nh, 0, 3, STBIR_ALPHA_CHANNEL_NONE, 0, STBIR_EDGE_CLAMP,
+                                        STBIR_FILTER_TRIANGLE, STBIR_COLORSPACE_LINEAR, NULL);
+        memset(rs, 114, (size_t)S * S * 3);
+        if (ok) {
+            int ox = (S - nw) / 2, oy = (S - nh) / 2;
+            for (int y = 0; y < nh; y++) memcpy(rs + ((size_t)(y + oy) * S + ox) * 3, tmp + (size_t)y * nw * 3, (size_t)nw * 3);
+        }
+        free(tmp);
+    } else {
+        ok = stbir_resize_uint8_generic(rgb, w, h, 0, rs, S, S, 0, 3, STBIR_ALPHA_CHANNEL_NONE, 0, STBIR_EDGE_CLAMP,
+                                        STBIR_FILTER_TRIANGLE, STBIR_COLORSPACE_LINEAR, NULL);
+    }
     if (!ok) {
         free(rs);
         LOGE("resize failed (%dx%d)", w, h);
@@ -399,9 +474,23 @@ static int classify_rgb(Model *m, const unsigned char *rgb, int w, int h, float 
 
     float l1[MAX_CLASSES], l2[MAX_CLASSES], p1[MAX_CLASSES], p2[MAX_CLASSES];
     to_tensor(rs, buf_a, 0);
-    if (cfg.tta) to_tensor(rs, buf_b, 1);
+    if (cfg.tta && !g_yolo) to_tensor(rs, buf_b, 1);
     free(rs);
     if (!model_run(m, buf_a, l1)) return 0;
+    if (g_yolo) {
+        /* detector: P(drone) = best box score; no "bird" class, everything else is "no drone" */
+        v->n = 2;
+        v->prob[DRONE_IDX] = l1[0] > 1.0f ? 1.0f : l1[0];
+        v->prob[0] = 1.0f - v->prob[DRONE_IDX];
+        v->best = v->prob[DRONE_IDX] >= 0.5f ? DRONE_IDX : 0;
+        v->label = v->prob[DRONE_IDX] >= cfg.conf ? DRONE_IDX : 0;
+        memcpy(g_best_box, l1 + 1, sizeof g_best_box);
+#ifdef TEST_FORCE_DRONE
+        v->prob[DRONE_IDX] = 0.99f;
+        v->label = v->best = DRONE_IDX;
+#endif
+        return 1;
+    }
     int n = g_nclass;
     softmax_n(l1, n, p1);
     if (cfg.tta) {
@@ -1067,8 +1156,8 @@ static void *supervisor_thread(void *arg) {
 
         if (t - last_beat >= 10000) {
             last_beat = t;
-            LOGI("heartbeat: alive | processed=%lu drone=%lu bird=%lu other=%lu uncertain=%lu failed=%lu | alarm=%s", p,
-                 dr, bi, ot, un, fa, alarm ? "ON" : "off");
+            LOGI("heartbeat: alive | processed=%lu drone=%lu %s=%lu other=%lu uncertain=%lu failed=%lu | alarm=%s", p,
+                 dr, CLASS_NAMES[0], bi, ot, un, fa, alarm ? "ON" : "off");
         }
         SLEEP_MS(50);
     }
@@ -1201,7 +1290,7 @@ static void usage(const char *prog) {
            "  --hold S           seconds the LED blinks in keep-running mode (default 10)\n"
            "  --snap-dir DIR     folder for alarm snapshots         (default alarms)\n"
            "  --save-frame       save one camera frame to <snap-dir>/camera_test.jpg and exit (check the view)\n"
-           "  --model FILE       ONNX model                         (default drone_classifier.onnx)\n"
+           "  --model FILE       ONNX model                         (default drone_yolov5s.onnx)\n"
            "  --ort-lib FILE     onnxruntime library                (default: next to the program / system)\n"
            "  --led-file FILE    file to write 1/0 for the alarm LED, e.g. /sys/class/gpio/gpio17/value\n"
            "  --led-invert       LED is active-low\n"
@@ -1231,7 +1320,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-tta")) cfg.tta = 0;
         else if (!strcmp(a, "--save-frame")) g_save_frame = 1;
         else if (!strcmp(a, "--snap-dir")) cfg.snap_dir = NEXT;
-        else if (!strcmp(a, "--conf")) cfg.conf = (float)atof(NEXT);
+        else if (!strcmp(a, "--conf")) { cfg.conf = (float)atof(NEXT); g_conf_user = 1; }
         else if (!strcmp(a, "--confirm")) cfg.confirm = atoi(NEXT);
         else if (!strcmp(a, "--hold")) cfg.hold_s = atoi(NEXT);
         else if (!strcmp(a, "--led-file")) cfg.led_file = NEXT;
@@ -1287,17 +1376,25 @@ int main(int argc, char **argv) {
             return 1;
         }
         /* learn the class count with a dummy frame */
-        float *probe = (float *)calloc(3 * IMG_SIZE * IMG_SIZE, sizeof(float)), lg[MAX_CLASSES];
-        if (probe && model_run(&model, probe, lg))
-            LOGI("model loaded: %s (%d classes: %s, %s%s)", cfg.model_path, g_nclass, CLASS_NAMES[0], CLASS_NAMES[1],
-                 g_nclass > 2 ? ", other" : "");
-        else
+        float *probe = (float *)calloc((size_t)3 * g_in * g_in, sizeof(float)), lg[MAX_CLASSES];
+        if (probe && model_run(&model, probe, lg)) {
+            if (g_yolo) {
+                CLASS_NAMES[0] = "no-drone";
+                if (!g_conf_user) cfg.conf = 0.50f; /* detector scores are lower than classifier probabilities */
+                LOGI("model loaded: %s (YOLO drone detector, input %dx%d, %d boxes, confidence >= %.2f)", cfg.model_path,
+                     g_in, g_in, g_yolo_rows, cfg.conf);
+            } else {
+                LOGI("model loaded: %s (%d classes: %s, %s%s, input %dx%d)", cfg.model_path, g_nclass, CLASS_NAMES[0],
+                     CLASS_NAMES[1], g_nclass > 2 ? ", other" : "", g_in, g_in);
+            }
+        } else {
             LOGI("model loaded: %s", cfg.model_path);
+        }
         free(probe);
     }
 
-    InferCtx ctx = {&model, (float *)malloc(sizeof(float) * 3 * IMG_SIZE * IMG_SIZE),
-                    (float *)malloc(sizeof(float) * 3 * IMG_SIZE * IMG_SIZE), 0, -2};
+    InferCtx ctx = {&model, (float *)malloc(sizeof(float) * 3 * g_in * g_in),
+                    (float *)malloc(sizeof(float) * 3 * g_in * g_in), 0, -2};
     if (!ctx.buf_a || !ctx.buf_b) { LOGE("out of memory"); return 1; }
     S.last_loop_ms = now_ms();
 
@@ -1347,8 +1444,8 @@ int main(int argc, char **argv) {
         free(ctx.buf_a);
         free(ctx.buf_b);
     }
-    LOGI("stopped. processed=%lu drone=%lu bird=%lu other=%lu uncertain=%lu failed=%lu exit_code=%d", S.processed,
-         S.drones, S.birds, S.others, S.uncertain, S.failed, g_exit_code);
+    LOGI("stopped. processed=%lu drone=%lu %s=%lu other=%lu uncertain=%lu failed=%lu exit_code=%d", S.processed,
+         S.drones, CLASS_NAMES[0], S.birds, S.others, S.uncertain, S.failed, g_exit_code);
 #ifndef _WIN32
     closelog();
 #endif
