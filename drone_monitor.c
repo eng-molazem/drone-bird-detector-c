@@ -1,23 +1,27 @@
 /*
  * drone_monitor.c  -  Drone / Bird detector service in C (ONNX Runtime + pthreads)
  *
- *   thread 1 (inference_thread)  : grabs frames from the CAMERA (default) or watches a folder
- *                                  of images, runs the trained model (drone_classifier.onnx)
- *                                  and decides drone or not.
+ *   thread 1 (inference_thread)  : takes the newest camera frame (or watches a folder of images),
+ *                                  runs the trained model (drone_classifier.onnx), decides drone or not.
  *   thread 2 (supervisor_thread) : never stops; keeps the program alive, drives the alarm
  *                                  (siren + LED/button), writes heartbeat + watchdog logs.
+ *   capture thread (camera mode) : reads the camera continuously so the live preview stays smooth.
+ *   main thread                  : shows the live preview window (Windows).
  *   logging                      : syslog(3) on Linux/Raspberry Pi, log file + console on Windows.
  *
  * Camera mode (default): when a drone is confirmed in --confirm consecutive frames the program
  * saves a snapshot, fires the alarm (siren + LED) for --alarm-seconds and then CLOSES (exit code 10).
  *
+ * The model may have 2 classes (bird, drone) or 3 classes (bird, drone, other); the number is read
+ * from the model. Only "drone" raises the alarm.
+ *
  * Build (Windows, 64-bit MinGW):  see build.bat
  * Build (Linux/RPi, folder mode): gcc -O2 -std=gnu99 drone_monitor.c -o drone_monitor -lpthread -ldl -lm
  *
- * Run:  drone_monitor                       (camera 0)
+ * Run:  drone_monitor                       (camera 0, with preview window)
  *       drone_monitor --list-cameras
- *       drone_monitor --camera 1 --confirm 3 --alarm-seconds 10
- *       drone_monitor --watch incoming      (folder mode, as before)
+ *       drone_monitor --record data/other   (save camera frames to a folder, to collect training data)
+ *       drone_monitor --watch incoming      (folder mode)
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -81,9 +85,11 @@ static const GUID MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME = {0x60d0e559, 0x52f8, 0x
 
 /* ------------------------------------------------------------------ constants */
 #define IMG_SIZE 320 /* must match training (IMG_SIZE) */
-#define NUM_CLASSES 2
-/* class order from training: index 0 = bird, index 1 = drone */
+#define MAX_CLASSES 8
+/* class order from training (alphabetical): 0 = bird, 1 = drone, 2 = other (3-class model only) */
 #define DRONE_IDX 1
+static const char *CLASS_NAMES[3] = {"bird", "drone", "other"};
+static int g_nclass = 2; /* read from the model */
 static const float MEAN[3] = {0.485f, 0.456f, 0.406f};
 static const float STD[3] = {0.229f, 0.224f, 0.225f};
 
@@ -101,16 +107,19 @@ typedef struct {
     int poll_ms;              /* folder polling interval */
     int max_seconds;          /* 0 = run forever (used for tests) */
     int camera_index;         /* camera number */
-    int interval_ms;          /* pause between camera frames */
+    int interval_ms;          /* pause between inferences */
     int stop_on_drone;        /* -1 auto (camera: yes, folder: no), 0 no, 1 yes */
     int alarm_s;              /* siren duration before the program closes */
     int tta;                  /* 1 = average original + mirrored image */
     int list_cams;            /* --list-cameras */
     const char *snap_dir;     /* where alarm snapshots are saved */
+    const char *record_dir;   /* --record: save camera frames here instead of classifying */
+    int record_ms;            /* --record-interval */
+    int preview;              /* show the live window */
 } Config;
 
 static Config cfg = {"drone_classifier.onnx", NULL, NULL, NULL, 0, NULL, 0.80f, 0, 10, 500, 0,
-                     0, 200, -1, 5, 1, 0, "alarms"};
+                     0, 200, -1, 5, 1, 0, "alarms", NULL, 1000, 1};
 
 static volatile int g_exit_code = 0;
 static int g_save_frame = 0; /* --save-frame */
@@ -172,8 +181,10 @@ typedef struct {
     unsigned long failed;
     int fired;                /* drone confirmed: siren + close program */
     int t1_done;              /* inference thread finished */
+    int cap_done;             /* capture thread finished (camera released) */
+    unsigned long others;     /* 3-class model: frames classified "other" */
 } Shared;
-static Shared S = {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static Shared S = {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 static void on_signal(int sig) {
     (void)sig;
@@ -258,7 +269,7 @@ static void model_free(Model *m) {
     if (m->env) g_ort->ReleaseEnv(m->env);
 }
 
-/* One forward pass: input NCHW float (1x3xSxS) -> logits[2]. */
+/* One forward pass: input NCHW float (1x3xSxS) -> logits[g_nclass]. The first call also learns the class count. */
 static int model_run(Model *m, float *input, float *logits) {
     static const char *in_names[] = {"input"};
     static const char *out_names[] = {"logits"};
@@ -272,11 +283,20 @@ static int model_run(Model *m, float *input, float *logits) {
         return 0;
     if (ORT_OK(g_ort->Run(m->sess, NULL, in_names, (const OrtValue *const *)&in, 1, out_names, 1, &out), "Run")) {
         float *p = NULL;
-        if (ORT_OK(g_ort->GetTensorMutableData(out, (void **)&p), "GetTensorMutableData")) {
-            logits[0] = p[0];
-            logits[1] = p[1];
-            ok = 1;
+        OrtTensorTypeAndShapeInfo *info = NULL;
+        size_t n = 0;
+        if (ORT_OK(g_ort->GetTensorMutableData(out, (void **)&p), "GetTensorMutableData") &&
+            ORT_OK(g_ort->GetTensorTypeAndShape(out, &info), "GetTensorTypeAndShape") &&
+            ORT_OK(g_ort->GetTensorShapeElementCount(info, &n), "GetTensorShapeElementCount")) {
+            if (n >= 2 && n <= MAX_CLASSES) {
+                for (size_t i = 0; i < n; i++) logits[i] = p[i];
+                g_nclass = (int)n;
+                ok = 1;
+            } else {
+                LOGE("unexpected model output size %d", (int)n);
+            }
         }
+        if (info) g_ort->ReleaseTensorTypeAndShapeInfo(info);
     }
     if (out) g_ort->ReleaseValue(out);
     g_ort->ReleaseValue(in);
@@ -318,6 +338,21 @@ static int file_ready_u8(const char *p) {
 }
 #endif
 
+/* make a folder and all its parents ("data/other" etc.) */
+static void mkdirs(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char c = *p;
+            *p = 0;
+            MKDIR(tmp);
+            *p = c;
+        }
+    }
+    MKDIR(tmp);
+}
+
 /* ------------------------------------------------------------------ image preprocessing */
 /* RGB bytes (SxSx3, HWC) -> normalized float NCHW; flip = mirror horizontally (TTA like in training eval). */
 static void to_tensor(const unsigned char *rgb, float *dst, int flip) {
@@ -331,17 +366,24 @@ static void to_tensor(const unsigned char *rgb, float *dst, int flip) {
     }
 }
 
-static void softmax2(const float *l, float *p) {
-    float m = l[0] > l[1] ? l[0] : l[1];
-    float e0 = expf(l[0] - m), e1 = expf(l[1] - m);
-    p[0] = e0 / (e0 + e1);
-    p[1] = e1 / (e0 + e1);
+static void softmax_n(const float *l, int n, float *p) {
+    float m = l[0], sum = 0;
+    for (int i = 1; i < n; i++) if (l[i] > m) m = l[i];
+    for (int i = 0; i < n; i++) { p[i] = expf(l[i] - m); sum += p[i]; }
+    for (int i = 0; i < n; i++) p[i] /= sum;
 }
 
 typedef struct {
-    float prob[NUM_CLASSES];
-    int label; /* 0 bird, 1 drone, -1 uncertain */
+    float prob[MAX_CLASSES];
+    int n;     /* number of classes */
+    int label; /* class index, or -1 = uncertain */
+    int best;  /* most likely class index */
 } Verdict;
+
+static const char *label_name(int label) {
+    if (label < 0) return "uncertain";
+    return label < 3 ? CLASS_NAMES[label] : "?";
+}
 
 /* RGB frame (w x h x 3) -> resize to SxS (bilinear, anti-aliased) -> model (+ flip-TTA) -> verdict. */
 static int classify_rgb(Model *m, const unsigned char *rgb, int w, int h, float *buf_a, float *buf_b, Verdict *v) {
@@ -355,26 +397,30 @@ static int classify_rgb(Model *m, const unsigned char *rgb, int w, int h, float 
         return 0;
     }
 
-    float l1[2], l2[2], p1[2], p2[2];
+    float l1[MAX_CLASSES], l2[MAX_CLASSES], p1[MAX_CLASSES], p2[MAX_CLASSES];
     to_tensor(rs, buf_a, 0);
     if (cfg.tta) to_tensor(rs, buf_b, 1);
     free(rs);
     if (!model_run(m, buf_a, l1)) return 0;
-    softmax2(l1, p1);
+    int n = g_nclass;
+    softmax_n(l1, n, p1);
     if (cfg.tta) {
         if (!model_run(m, buf_b, l2)) return 0;
-        softmax2(l2, p2);
+        softmax_n(l2, n, p2);
     } else {
-        p2[0] = p1[0];
-        p2[1] = p1[1];
+        memcpy(p2, p1, sizeof p1);
     }
-    for (int i = 0; i < NUM_CLASSES; i++) v->prob[i] = 0.5f * (p1[i] + p2[i]);
-    int best = v->prob[1] > v->prob[0] ? 1 : 0;
-    v->label = v->prob[best] >= cfg.conf ? best : -1;
+    v->n = n;
+    v->best = 0;
+    for (int i = 0; i < n; i++) {
+        v->prob[i] = 0.5f * (p1[i] + p2[i]);
+        if (v->prob[i] > v->prob[v->best]) v->best = i;
+    }
+    v->label = v->prob[v->best] >= cfg.conf ? v->best : -1;
 #ifdef TEST_FORCE_DRONE /* test build only: pretend every frame is a drone (to test the alarm path) */
-    v->prob[0] = 0.01f;
-    v->prob[1] = 0.99f;
-    v->label = DRONE_IDX;
+    for (int i = 0; i < n; i++) v->prob[i] = 0.005f;
+    v->prob[DRONE_IDX] = 0.99f;
+    v->label = v->best = DRONE_IDX;
 #endif
     return 1;
 }
@@ -392,6 +438,44 @@ static int classify_file(Model *m, const char *path, float *buf_a, float *buf_b,
     int ok = classify_rgb(m, img, w, h, buf_a, buf_b, v);
     stbi_image_free(img);
     return ok;
+}
+
+/* ------------------------------------------------------------------ live preview data (shared with the window) */
+typedef struct {
+    pthread_mutex_t mu;
+    unsigned char *bgrx; /* w*h*4, top-down */
+    int w, h;
+    char text[160];
+    int state; /* 0 normal, 1 drone suspected, 2 uncertain/other info */
+    unsigned long rec_count;
+} Preview;
+static Preview P = {PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, "waiting for camera...", 0, 0};
+
+static void preview_set_text(const char *text, int state) {
+    pthread_mutex_lock(&P.mu);
+    snprintf(P.text, sizeof P.text, "%s", text);
+    P.state = state;
+    pthread_mutex_unlock(&P.mu);
+}
+
+static void preview_publish(const unsigned char *rgb, int w, int h) {
+    if (!cfg.preview) return;
+    pthread_mutex_lock(&P.mu);
+    if (!P.bgrx || P.w != w || P.h != h) {
+        free(P.bgrx);
+        P.bgrx = (unsigned char *)malloc((size_t)w * h * 4);
+        P.w = w;
+        P.h = h;
+    }
+    if (P.bgrx) {
+        for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
+            P.bgrx[i * 4 + 0] = rgb[i * 3 + 2];
+            P.bgrx[i * 4 + 1] = rgb[i * 3 + 1];
+            P.bgrx[i * 4 + 2] = rgb[i * 3 + 0];
+            P.bgrx[i * 4 + 3] = 0;
+        }
+    }
+    pthread_mutex_unlock(&P.mu);
 }
 
 /* ------------------------------------------------------------------ camera (Windows: Media Foundation) */
@@ -631,7 +715,7 @@ static void siren_step(int phase) {
 static void save_snapshot(const unsigned char *rgb, int w, int h, float p_drone) {
     char path[512], ts[32];
     time_t t = time(NULL);
-    MKDIR(cfg.snap_dir);
+    mkdirs(cfg.snap_dir);
     strftime(ts, sizeof ts, "%Y%m%d_%H%M%S", localtime(&t));
     snprintf(path, sizeof path, "%s/drone_%s_%d.jpg", cfg.snap_dir, ts, (int)(p_drone * 100));
     if (stbi_write_jpg(path, w, h, 3, rgb, 90)) LOGW("snapshot saved: %s", path);
@@ -664,15 +748,26 @@ typedef struct {
     int last_label; /* previous verdict (camera mode logs only changes) */
 } InferCtx;
 
+/* "bird=3.1% drone=96.9% other=0.0%" */
+static void probs_text(const Verdict *v, char *out, size_t n) {
+    out[0] = 0;
+    for (int i = 0; i < v->n && i < 3; i++) {
+        size_t l = strlen(out);
+        snprintf(out + l, n - l, "%s%s=%.1f%%", i ? " " : "", CLASS_NAMES[i], v->prob[i] * 100);
+    }
+}
+
 /* Update counters / alarm state for one verdict. Returns 1 when the drone alarm was fired. */
 static int apply_verdict(InferCtx *c, const char *src, const Verdict *v, const unsigned char *rgb, int w, int h,
                          long long dt_ms) {
-    const char *what = v->label == DRONE_IDX ? "DRONE" : (v->label == 0 ? "bird" : "uncertain");
     int cam_mode = cfg.watch_dir == NULL;
     int fired = 0;
+    char probs[128];
+    probs_text(v, probs, sizeof probs);
+    const char *what = v->label == DRONE_IDX ? "DRONE" : label_name(v->label);
 
     if (!cam_mode || v->label == DRONE_IDX || v->label != c->last_label)
-        LOGI("%s bird=%.1f%% drone=%.1f%% -> %s (%lld ms)", src, v->prob[0] * 100, v->prob[1] * 100, what, dt_ms);
+        LOGI("%s %s -> %s (%lld ms)", src, probs, what, dt_ms);
     c->last_label = v->label;
 
     pthread_mutex_lock(&S.mu);
@@ -691,9 +786,18 @@ static int apply_verdict(InferCtx *c, const char *src, const Verdict *v, const u
     } else {
         c->streak = 0;
         if (v->label == 0) S.birds++;
+        else if (v->label == 2) S.others++;
         else S.uncertain++;
     }
     pthread_mutex_unlock(&S.mu);
+
+    if (cam_mode) {
+        char t[160];
+        if (v->label == DRONE_IDX) snprintf(t, sizeof t, "DRONE? %.0f%%  (%d/%d)", v->prob[1] * 100, c->streak, cfg.confirm);
+        else if (v->label < 0) snprintf(t, sizeof t, "uncertain (best: %s %.0f%%)", label_name(v->best), v->prob[v->best] * 100);
+        else snprintf(t, sizeof t, "%s %.0f%%", label_name(v->label), v->prob[v->label] * 100);
+        preview_set_text(t, v->label == DRONE_IDX ? 1 : (v->label < 0 ? 2 : 0));
+    }
 
     if (v->label == DRONE_IDX) {
         LOGW("DRONE DETECTED %s confidence=%.1f%% (%d/%d)", src, v->prob[1] * 100, c->streak, cfg.confirm);
@@ -764,18 +868,36 @@ static void folder_loop(InferCtx *c) {
     }
 }
 
-static void camera_loop(InferCtx *c) {
+/* ---- newest camera frame, handed from the capture thread to the inference thread */
+typedef struct {
+    pthread_mutex_t mu;
+    unsigned char *rgb;
+    int w, h;
+    unsigned long seq;
+} Latest;
+static Latest L = {PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0};
+
+static void *capture_thread(void *arg) {
+    (void)arg;
     int errors = 0;
+    unsigned long rec_n = 0;
+    long long last_rec = 0;
     mf_init();
     Cam *cam = cam_open(cfg.camera_index);
     if (!cam) {
-        LOGE("[thread1] cannot start the camera, exiting");
+        LOGE("[capture] cannot start the camera, exiting");
         g_exit_code = 3;
         g_running = 0;
-        return;
+        pthread_mutex_lock(&S.mu);
+        S.cap_done = 1;
+        pthread_mutex_unlock(&S.mu);
+        return NULL;
     }
-    LOGI("[thread1] camera mode: camera %d, %dx%d, conf>=%.0f%%, confirm=%d frames", cfg.camera_index, cam->w, cam->h,
-         cfg.conf * 100, cfg.confirm);
+    LOGI("[capture] camera %d opened: %dx%d", cfg.camera_index, cam->w, cam->h);
+    if (cfg.record_dir) {
+        mkdirs(cfg.record_dir);
+        LOGI("[capture] RECORD mode: saving a frame every %d ms to %s (stop with Esc / Ctrl+C)", cfg.record_ms, cfg.record_dir);
+    }
     while (g_running) {
         int r = cam_grab(cam);
         if (r < 0) {
@@ -789,35 +911,101 @@ static void camera_loop(InferCtx *c) {
             continue;
         }
         if (r == 0) {
-            SLEEP_MS(10);
+            SLEEP_MS(5);
             continue;
         }
         errors = 0;
+        preview_publish(cam->rgb, cam->w, cam->h);
 
         if (g_save_frame) { /* --save-frame: write the first frame so the camera view can be checked, then stop */
             char path[512];
-            MKDIR(cfg.snap_dir);
+            mkdirs(cfg.snap_dir);
             snprintf(path, sizeof path, "%s/camera_test.jpg", cfg.snap_dir);
             stbi_write_jpg(path, cam->w, cam->h, 3, cam->rgb, 90);
             LOGI("camera test frame saved: %s (%dx%d)", path, cam->w, cam->h);
             g_running = 0;
             break;
         }
+        if (cfg.record_dir) {
+            long long t = now_ms();
+            if (t - last_rec >= cfg.record_ms) {
+                char path[1024], ts[32], txt[64];
+                time_t tt = time(NULL);
+                last_rec = t;
+                strftime(ts, sizeof ts, "%Y%m%d_%H%M%S", localtime(&tt));
+                snprintf(path, sizeof path, "%s/frame_%s_%03d.jpg", cfg.record_dir, ts, (int)(t % 1000));
+                if (stbi_write_jpg(path, cam->w, cam->h, 3, cam->rgb, 92)) rec_n++;
+                snprintf(txt, sizeof txt, "REC  %lu frames saved", rec_n);
+                preview_set_text(txt, 3);
+                if (rec_n % 20 == 0) LOGI("[capture] %lu frames saved", rec_n);
+            }
+        } else {
+            pthread_mutex_lock(&L.mu);
+            if (!L.rgb || L.w != cam->w || L.h != cam->h) {
+                free(L.rgb);
+                L.rgb = (unsigned char *)malloc((size_t)cam->w * cam->h * 3);
+                L.w = cam->w;
+                L.h = cam->h;
+            }
+            if (L.rgb) {
+                memcpy(L.rgb, cam->rgb, (size_t)cam->w * cam->h * 3);
+                L.seq++;
+            }
+            pthread_mutex_unlock(&L.mu);
+        }
+    }
+    cam_close(cam);
+    LOGI("[capture] camera released (%lu frames recorded)", rec_n);
+    pthread_mutex_lock(&S.mu);
+    S.cap_done = 1;
+    pthread_mutex_unlock(&S.mu);
+    return NULL;
+}
+
+static void camera_loop(InferCtx *c) {
+    if (cfg.record_dir) { /* recording only: nothing to classify */
+        while (g_running) SLEEP_MS(100);
+        return;
+    }
+    LOGI("[thread1] camera mode: camera %d, conf>=%.0f%%, confirm=%d frames", cfg.camera_index, cfg.conf * 100, cfg.confirm);
+    unsigned char *local = NULL;
+    int lw = 0, lh = 0;
+    unsigned long last_seq = 0;
+    while (g_running) {
+        int got = 0;
+        pthread_mutex_lock(&L.mu);
+        if (L.rgb && L.seq != last_seq) {
+            if (!local || lw != L.w || lh != L.h) {
+                free(local);
+                local = (unsigned char *)malloc((size_t)L.w * L.h * 3);
+                lw = L.w;
+                lh = L.h;
+            }
+            if (local) {
+                memcpy(local, L.rgb, (size_t)lw * lh * 3);
+                last_seq = L.seq;
+                got = 1;
+            }
+        }
+        pthread_mutex_unlock(&L.mu);
+        if (!got) {
+            SLEEP_MS(10);
+            continue;
+        }
 
         Verdict v;
         long long t0 = now_ms();
-        if (!classify_rgb(c->model, cam->rgb, cam->w, cam->h, c->buf_a, c->buf_b, &v)) {
+        if (!classify_rgb(c->model, local, lw, lh, c->buf_a, c->buf_b, &v)) {
             pthread_mutex_lock(&S.mu);
             S.failed++;
             pthread_mutex_unlock(&S.mu);
             SLEEP_MS(200);
             continue;
         }
-        if (apply_verdict(c, "camera", &v, cam->rgb, cam->w, cam->h, now_ms() - t0)) break; /* drone confirmed */
+        if (apply_verdict(c, "camera", &v, local, lw, lh, now_ms() - t0)) break; /* drone confirmed */
         SLEEP_MS(cfg.interval_ms);
     }
-    cam_close(cam);
-    LOGI("[thread1] camera released");
+    free(local);
 }
 
 static void *inference_thread(void *arg) {
@@ -842,7 +1030,7 @@ static void *supervisor_thread(void *arg) {
         long long t = now_ms();
         pthread_mutex_lock(&S.mu);
         long long until = S.alarm_until_ms, loop = S.last_loop_ms;
-        unsigned long p = S.processed, dr = S.drones, bi = S.birds, un = S.uncertain, fa = S.failed;
+        unsigned long p = S.processed, dr = S.drones, bi = S.birds, un = S.uncertain, fa = S.failed, ot = S.others;
         int fired = S.fired;
         pthread_mutex_unlock(&S.mu);
 
@@ -868,17 +1056,19 @@ static void *supervisor_thread(void *arg) {
         was_alarm = alarm;
         led_set(alarm ? (int)((t / 250) % 2 == 0) : 0); /* blink 2 Hz while alarmed */
 
-        if (loop && t - loop > 30000 && !stall_reported) {
-            stall_reported = 1;
-            LOGE("WATCHDOG: no frames / no response from the inference thread for 30 s");
-        } else if (loop && t - loop <= 30000) {
-            stall_reported = 0;
+        if (!cfg.record_dir) {
+            if (loop && t - loop > 30000 && !stall_reported) {
+                stall_reported = 1;
+                LOGE("WATCHDOG: no frames / no response from the inference thread for 30 s");
+            } else if (loop && t - loop <= 30000) {
+                stall_reported = 0;
+            }
         }
 
         if (t - last_beat >= 10000) {
             last_beat = t;
-            LOGI("heartbeat: alive | processed=%lu drone=%lu bird=%lu uncertain=%lu failed=%lu | alarm=%s", p, dr, bi,
-                 un, fa, alarm ? "ON" : "off");
+            LOGI("heartbeat: alive | processed=%lu drone=%lu bird=%lu other=%lu uncertain=%lu failed=%lu | alarm=%s", p,
+                 dr, bi, ot, un, fa, alarm ? "ON" : "off");
         }
         SLEEP_MS(50);
     }
@@ -887,18 +1077,125 @@ static void *supervisor_thread(void *arg) {
     return NULL;
 }
 
+/* ------------------------------------------------------------------ live preview window (Windows, main thread) */
+#ifdef _WIN32
+static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_TIMER: InvalidateRect(hwnd, NULL, FALSE); return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE || wp == 'Q') g_running = 0;
+        return 0;
+    case WM_CLOSE: g_running = 0; return 0;
+    case WM_PAINT: {
+        static HFONT font = NULL;
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int cw = rc.right, ch = rc.bottom;
+        if (cw > 0 && ch > 0) {
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = CreateCompatibleBitmap(dc, cw, ch);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            FillRect(mem, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            if (!font) font = CreateFontA(-26, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+
+            char text[160];
+            int state;
+            pthread_mutex_lock(&P.mu);
+            strncpy(text, P.text, sizeof text);
+            text[sizeof text - 1] = 0;
+            state = P.state;
+            if (P.bgrx) {
+                BITMAPINFO bi;
+                memset(&bi, 0, sizeof bi);
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = P.w;
+                bi.bmiHeader.biHeight = -P.h; /* top-down */
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                int dw = cw, dh = cw * P.h / P.w; /* keep the aspect ratio */
+                if (dh > ch) { dh = ch; dw = ch * P.w / P.h; }
+                SetStretchBltMode(mem, COLORONCOLOR);
+                StretchDIBits(mem, (cw - dw) / 2, (ch - dh) / 2, dw, dh, 0, 0, P.w, P.h, P.bgrx, &bi, DIB_RGB_COLORS, SRCCOPY);
+            }
+            pthread_mutex_unlock(&P.mu);
+
+            pthread_mutex_lock(&S.mu);
+            int alarm = S.fired;
+            pthread_mutex_unlock(&S.mu);
+
+            RECT bar = {0, 0, cw, 44};
+            COLORREF bg = alarm ? RGB(200, 0, 0) : (state == 1 ? RGB(200, 110, 0) : (state == 3 ? RGB(150, 0, 0) : (state == 2 ? RGB(80, 80, 80) : RGB(0, 110, 40))));
+            HBRUSH br = CreateSolidBrush(bg);
+            FillRect(mem, &bar, br);
+            DeleteObject(br);
+            SelectObject(mem, font);
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, RGB(255, 255, 255));
+            const char *shown = alarm ? "*** ALARM - DRONE DETECTED ***" : text;
+            TextOutA(mem, 12, 6, shown, (int)strlen(shown));
+
+            BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+/* runs in the main thread until g_running becomes 0 */
+static void preview_loop(long long start) {
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = GetModuleHandle(NULL);
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.lpszClassName = "DroneMonitorWnd";
+    RegisterClassA(&wc);
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Drone Monitor  -  Esc = quit", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 840, 660, NULL, NULL, wc.hInstance, NULL);
+    if (!hwnd) {
+        LOGW("cannot create the preview window");
+        while (g_running) SLEEP_MS(100);
+        return;
+    }
+    SetTimer(hwnd, 1, 40, NULL);
+    while (g_running) {
+        MSG m;
+        while (PeekMessage(&m, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessage(&m);
+        }
+        if (cfg.max_seconds > 0 && now_ms() - start >= (long long)cfg.max_seconds * 1000) g_running = 0;
+        SLEEP_MS(10);
+    }
+    /* keep the window alive a moment so the ALARM banner is visible until the end */
+    DestroyWindow(hwnd);
+}
+#endif
+
 /* ------------------------------------------------------------------ main */
 static void usage(const char *prog) {
     printf("usage: %s [options]\n"
-           "  (no source option)   use the camera                    (camera 0)\n"
+           "  (no source option)   use the camera                    (camera 0), with a live preview window\n"
            "  --camera N         camera number                      (default 0)\n"
            "  --list-cameras     show the available cameras and exit\n"
+           "  --no-preview       do not show the preview window\n"
+           "  --record DIR       save camera frames to DIR (no detection) - to collect training images\n"
+           "  --record-interval MS  time between saved frames       (default 1000)\n"
            "  --watch DIR        folder mode: classify images dropped into DIR instead of using a camera\n"
            "  --confirm N        drone frames in a row before the alarm (default 3 camera / 1 folder)\n"
            "  --alarm-seconds S  siren duration before the program closes (default 5)\n"
            "  --keep-running     do not close after a drone (blink the LED and continue)\n"
            "  --stop-on-drone    close after a drone also in folder mode\n"
-           "  --interval MS      pause between camera frames        (default 200)\n"
+           "  --interval MS      pause between inferences           (default 200)\n"
            "  --conf X           min confidence 0..1                (default 0.80)\n"
            "  --no-tta           do not use the mirrored-image average (2x faster, slightly less accurate)\n"
            "  --hold S           seconds the LED blinks in keep-running mode (default 10)\n"
@@ -924,6 +1221,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--watch")) cfg.watch_dir = NEXT;
         else if (!strcmp(a, "--camera")) cfg.camera_index = atoi(NEXT);
         else if (!strcmp(a, "--list-cameras")) cfg.list_cams = 1;
+        else if (!strcmp(a, "--no-preview")) cfg.preview = 0;
+        else if (!strcmp(a, "--record")) cfg.record_dir = NEXT;
+        else if (!strcmp(a, "--record-interval")) cfg.record_ms = atoi(NEXT);
         else if (!strcmp(a, "--interval")) cfg.interval_ms = atoi(NEXT);
         else if (!strcmp(a, "--alarm-seconds")) cfg.alarm_s = atoi(NEXT);
         else if (!strcmp(a, "--keep-running")) cfg.stop_on_drone = 0;
@@ -944,6 +1244,11 @@ int main(int argc, char **argv) {
     if (cfg.confirm <= 0) cfg.confirm = cam_mode ? 3 : 1;
     if (cfg.stop_on_drone < 0) cfg.stop_on_drone = cam_mode ? 1 : 0;
     if (cfg.alarm_s < 1) cfg.alarm_s = 1;
+    if (cfg.record_ms < 100) cfg.record_ms = 100;
+    if (g_save_frame || !cam_mode) cfg.preview = 0;
+#ifndef _WIN32
+    cfg.preview = 0;
+#endif
 
 #ifdef _WIN32
     if (!cfg.log_file) cfg.log_file = "drone_monitor.log"; /* no syslog on Windows */
@@ -969,54 +1274,81 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
+    int need_model = !(cam_mode && (cfg.record_dir || g_save_frame));
     LOGI("drone_monitor starting (model=%s source=%s conf=%.2f confirm=%d stop_on_drone=%d)", cfg.model_path,
          cam_mode ? "camera" : cfg.watch_dir, cfg.conf, cfg.confirm, cfg.stop_on_drone);
     if (!cam_mode) MKDIR(cfg.watch_dir);
 
     Model model;
-    if (!load_ort_api(cfg.ort_lib) || !model_load(&model, cfg.model_path)) {
-        LOGE("startup failed, exiting");
-        return 1;
+    memset(&model, 0, sizeof model);
+    if (need_model) {
+        if (!load_ort_api(cfg.ort_lib) || !model_load(&model, cfg.model_path)) {
+            LOGE("startup failed, exiting");
+            return 1;
+        }
+        /* learn the class count with a dummy frame */
+        float *probe = (float *)calloc(3 * IMG_SIZE * IMG_SIZE, sizeof(float)), lg[MAX_CLASSES];
+        if (probe && model_run(&model, probe, lg))
+            LOGI("model loaded: %s (%d classes: %s, %s%s)", cfg.model_path, g_nclass, CLASS_NAMES[0], CLASS_NAMES[1],
+                 g_nclass > 2 ? ", other" : "");
+        else
+            LOGI("model loaded: %s", cfg.model_path);
+        free(probe);
     }
-    LOGI("model loaded: %s", cfg.model_path);
 
     InferCtx ctx = {&model, (float *)malloc(sizeof(float) * 3 * IMG_SIZE * IMG_SIZE),
                     (float *)malloc(sizeof(float) * 3 * IMG_SIZE * IMG_SIZE), 0, -2};
     if (!ctx.buf_a || !ctx.buf_b) { LOGE("out of memory"); return 1; }
     S.last_loop_ms = now_ms();
 
-    pthread_t t1, t2;
+    pthread_t t1, t2, t3;
     if (pthread_create(&t1, NULL, inference_thread, &ctx) != 0 || pthread_create(&t2, NULL, supervisor_thread, NULL) != 0) {
         LOGE("cannot create threads");
         return 1;
     }
+    if (cam_mode) {
+        if (pthread_create(&t3, NULL, capture_thread, NULL) != 0) {
+            LOGE("cannot create the capture thread");
+            return 1;
+        }
+    } else {
+        S.cap_done = 1;
+    }
 
     long long start = now_ms();
+#ifdef _WIN32
+    if (cfg.preview) preview_loop(start);
+#endif
     while (g_running) {
         SLEEP_MS(100);
         if (cfg.max_seconds > 0 && now_ms() - start >= (long long)cfg.max_seconds * 1000) g_running = 0;
     }
     LOGI("shutting down...");
 
-    /* the camera read can block if the camera stops sending frames: wait max 3 s, then give up on thread 1 */
-    int t1_done = 0;
-    for (int i = 0; i < 30 && !t1_done; i++) {
+    /* the camera read can block if the camera stops sending frames: wait max 3 s, then give up on the threads */
+    int t1_done = 0, cap_done = 0;
+    for (int i = 0; i < 30 && !(t1_done && cap_done); i++) {
         pthread_mutex_lock(&S.mu);
         t1_done = S.t1_done;
+        cap_done = S.cap_done;
         pthread_mutex_unlock(&S.mu);
-        if (!t1_done) SLEEP_MS(100);
+        if (!(t1_done && cap_done)) SLEEP_MS(100);
     }
     if (t1_done) pthread_join(t1, NULL);
-    else LOGW("inference thread is blocked in the camera driver; exiting anyway");
+    else LOGW("inference thread did not finish; exiting anyway");
+    if (cam_mode) {
+        if (cap_done) pthread_join(t3, NULL);
+        else LOGW("capture thread is blocked in the camera driver; exiting anyway");
+    }
     pthread_join(t2, NULL);
 
-    if (t1_done) {
-        model_free(&model);
+    if (t1_done && cap_done) {
+        if (need_model) model_free(&model);
         free(ctx.buf_a);
         free(ctx.buf_b);
     }
-    LOGI("stopped. processed=%lu drone=%lu bird=%lu uncertain=%lu failed=%lu exit_code=%d", S.processed, S.drones,
-         S.birds, S.uncertain, S.failed, g_exit_code);
+    LOGI("stopped. processed=%lu drone=%lu bird=%lu other=%lu uncertain=%lu failed=%lu exit_code=%d", S.processed,
+         S.drones, S.birds, S.others, S.uncertain, S.failed, g_exit_code);
 #ifndef _WIN32
     closelog();
 #endif

@@ -6,7 +6,7 @@ set GCC=D:\Program Files (x86)\Dev-Cpp\MinGW64\bin\gcc.exe
 set ORT_DIR=%LOCALAPPDATA%\Programs\Python\Python313\Lib\site-packages\onnxruntime\capi
 
 if not exist bin mkdir bin
-"%GCC%" -O2 -std=gnu99 -Wall -Wno-unused-function drone_monitor.c -o bin\drone_monitor.exe -lpthread -lm -lmfplat -lmf -lmfuuid -lole32 -luuid
+"%GCC%" -O2 -std=gnu99 -Wall -Wno-unused-function drone_monitor.c -o bin\drone_monitor.exe -lpthread -lm -lmfplat -lmf -lmfuuid -lole32 -luuid -lgdi32 -luser32
 if errorlevel 1 exit /b 1
 
 rem onnxruntime is loaded at run time from the folder of the exe

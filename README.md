@@ -4,9 +4,10 @@ A small C program that watches a **live camera** (or a folder of images), classi
 
 - **Model:** EfficientNetV2-S (transfer learning, PyTorch), exported to ONNX.
 - **Runtime:** plain C (`drone_monitor.c`) + ONNX Runtime C API. No Python needed to run it.
-- **Two pthreads:**
-  - **Thread 1 – inference:** grabs camera frames (or new images in a folder), runs the model, decides drone / bird / uncertain.
+- **Threads:**
+  - **Thread 1 – inference:** takes the newest camera frame (or new images in a folder), runs the model, decides drone / bird / other / uncertain.
   - **Thread 2 – supervisor:** always running; drives the siren and LED, writes a heartbeat, and watches thread 1 (watchdog).
+  - A **capture thread** reads the camera continuously (smooth live preview) and the **main thread** shows the preview window.
 - **Logging:** `syslog` on Linux, log file (`drone_monitor.log`) + console on Windows.
 
 ## How it works
@@ -28,14 +29,28 @@ A frame is classified as drone/bird only if the model confidence is at least `--
 
 | | |
 |---|---|
-| Classes | `bird` (0), `drone` (1) |
+| Classes | `bird` (0), `drone` (1), and optionally `other` (2). The program reads the class count from the model. Only `drone` raises the alarm. |
 | Architecture | EfficientNetV2-S, input 320×320 |
-| Dataset | Kaggle `muhammadsaoodsarwar/drone-vs-bird` |
-| Test accuracy | 99.85 % on 668 held-out images from the same dataset |
+| Dataset | Kaggle `muhammadsaoodsarwar/drone-vs-bird` (+ your own webcam frames for `other`) |
+| Test accuracy (2-class model) | 99.85 % on 668 held-out images from the same dataset |
 
-> The test set comes from the same dataset (near-duplicate frames are possible), so accuracy on your own images may be lower. The model only knows **drone** and **bird**: anything else (aircraft, kites, helicopters…) will be forced into one of them or reported as `uncertain`. Test with your own images before relying on it.
+> **Important – false alarms.** The 2-class model that is committed here only knows drone and bird, so it is forced to call *everything else* one of them. On a real webcam looking at a person in a room it reported "drone" with 97 % confidence. The 99.85 % figure comes from the same dataset and says nothing about that. To get a reliable alarm, train the 3-class model with frames from **your own camera** (next section) before using it.
 
 Training is done in [`drone_classifier.ipynb`](drone_classifier.ipynb) (Kaggle / Colab, GPU).
+
+## Make the alarm reliable: train with your own camera
+
+1. **Record frames** with the same camera and in the same place where you will use it (a few minutes each, move around, change lights, other people walking by):
+
+   ```powershell
+   .\bin\drone_monitor.exe --record data\other     # empty room, people, lights on/off, night, window...
+   .\bin\drone_monitor.exe --record data\drone     # a drone (toy / photo / video on a phone or screen) in front of the camera
+   ```
+   One frame per second is saved (`--record-interval MS` to change). Stop with `Esc`. Aim for **at least 500 frames in `other` and 200 in `drone`**, recorded in several different sessions.
+2. **Zip** the `data` folder and upload it to Kaggle as a new dataset whose name contains the word **`webcam`** (e.g. `drone-webcam-frames`).
+3. In Kaggle: open the notebook, enable the **GPU**, **Add Input** → the public dataset `drone-vs-bird`, your webcam dataset (and optionally `intel-image-classification`), then **Run All**. At the end download `drone_classifier.onnx` from the Output tab.
+4. Replace `drone_classifier.onnx` in the project folder. The notebook prints a threshold table (false alarms vs. drones detected); pick `--conf` from it.
+5. Test it: look at the camera with nothing in front of it, with people, in the dark, then show the drone. There must be no alarm until the drone appears. If you still get a false alarm, record some frames of that situation into `data\other` and retrain.
 
 ## Repository layout
 
@@ -96,6 +111,8 @@ Run from the project folder (the model path is relative to the current directory
 .\bin\drone_monitor.exe --camera 1 --confirm 3 --alarm-seconds 10
 ```
 
+A **live preview window** opens (green bar = normal, orange = drone suspected, red = alarm). `Esc` or closing the window quits; `--no-preview` disables it.
+
 Check what the camera sees before relying on it (saves `alarms/camera_test.jpg`):
 
 ```powershell
@@ -128,6 +145,9 @@ Copy `.jpg`, `.jpeg`, `.png` or `.bmp` images into `incoming/`. In folder mode t
 |---|---|---|
 | `--camera N` | `0` | Camera number (see `--list-cameras`) |
 | `--list-cameras` | | List cameras and exit |
+| `--no-preview` | off | Do not show the live window |
+| `--record DIR` | none | Save camera frames to DIR (no detection) to collect training images |
+| `--record-interval MS` | `1000` | Time between recorded frames |
 | `--watch DIR` | none | Folder mode instead of the camera |
 | `--confirm N` | `3` camera / `1` folder | Consecutive drone frames needed for the alarm |
 | `--alarm-seconds S` | `5` | Siren duration before the program closes |
@@ -168,7 +188,7 @@ Without `--led-file` there is no LED; the alarm is still the siren (Windows beep
 - **Camera capture is implemented for Windows only** (Media Foundation). On Linux / Raspberry Pi use folder mode for now (a V4L2 camera backend is not written yet).
 - Camera mode was tested with a virtual webcam showing a placeholder image; the alarm path was tested with a forced-drone test build. It has **not** been tested on a real drone in front of a camera.
 - A frame takes roughly 0.2–0.7 s on a laptop CPU (about 1–5 frames/s), so fast-moving small drones may be missed. `--no-tta` roughly halves that.
-- The model only knows drone and bird, so it reports one of them for almost anything (a black placeholder frame came out as "bird" with 95 %). `--confirm 3` and `--conf` reduce false alarms but do not remove them.
+- The committed 2-class model only knows drone and bird, so it reports one of them for almost anything (a black placeholder frame came out as "bird" with 95 %, a person in a room as "drone" with 97 %). `--confirm` and `--conf` cannot fix that for a still scene; train the 3-class model with your own frames (see above).
 - Only drone vs bird. No "other object" class.
 - JPEG EXIF orientation is **not** applied (the Python training pipeline did apply it), so rotated phone photos may be classified slightly worse.
 - Very small images (e.g. 16×16) are upscaled slightly differently from the Python pipeline and can give different probabilities.
